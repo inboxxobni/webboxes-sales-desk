@@ -385,6 +385,15 @@ export function rfqCreate(desk: Desk, input: { customer: string; text: string },
     })
   }
 
+  // nothing readable is not a request: no record is made, and the caller is told what to ask the customer
+  if (!items.length)
+    throw new Refusal(
+      'no_items',
+      unparsed.length
+        ? `I could not read an item with a quantity in that text (not understood: ${unparsed.slice(0, 3).map((u) => `"${u.slice(0, 60)}"`).join(', ')}). Ask the customer which items they want and how many, then try again.`
+        : 'I could not read any item in that text. Ask the customer which items they want and how many, then try again.',
+    )
+
   room(desk.rfqs, LIMITS.rfqs, 'requests for quotation')
   desk.counters.rfq += 1
 

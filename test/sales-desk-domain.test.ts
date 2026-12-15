@@ -167,6 +167,12 @@ test('rfq.create: what cannot be read is listed, not guessed', () => {
   assert.deepEqual(r.items.map((i) => [i.matched_sku, i.quantity]), [['CAM-FHD', 10]])
   assert.deepEqual(r.unparsed, ['the thing we talked about last week on the phone', 'we need it all soon'])
   assert.match(r.summary, /2 parts of the text could not be read as an item/)
+  // a text with nothing readable makes no record, and says what to ask
+  const before = desk.counters.rfq
+  refused(() => rfqCreate(desk, { customer: 'Gamma', text: 'the thing we talked about last week on the phone' }, NOW), 'no_items', /could not read an item.*the thing we talked about.*Ask the customer which items they want and how many/s)
+  refused(() => rfqCreate(desk, { customer: 'Gamma', text: 'thanks' }, NOW), 'no_items', /could not read any item/)
+  assert.equal(desk.counters.rfq, before)
+  assert.equal(desk.rfqs.length, 1)
   refused(() => rfqCreate(desk, { customer: 'G', text: '   ' }, NOW), 'no_text')
   refused(() => rfqCreate(desk, { customer: ' ', text: '10 webcam' }, NOW), 'no_customer')
 })
