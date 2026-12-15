@@ -23,6 +23,9 @@ spec:
     # A feature is a plugin: its folder plugins/<name>/ plus a row of its own above this one (`- id: notes` / `name: notes`), which Settings > Plugins
     # switches with `disabled: true`. This row starts the folders that have no row yet (a live install with `.acryl/bin/acryl plugin add`); a folder with
     # a row is never started twice. Read-only when NODE_ENV=production.
+    # The sales desk: an operations target for a sales rep (inventory, draft invoices, draft emails, requests for quotation). Its folder is plugins/sales-desk/.
+    - id: sales-desk
+      name: sales-desk
     - id: extensions
       name: extensions
     # Sharing: `npm run acryl -- plugin pull github:<owner>/<repo>@<version>` installs a plugin someone released (development only).
@@ -35,3 +38,129 @@ spec:
     # The door: an agent working in this folder looks at the page and acts on it through .acryl/bin/acryl. Development only: src/app.ts leaves it out when NODE_ENV=production.
     - id: acryl-door
       name: acryl-door
+  # What this box offers other boxes and agents through the broker (spec 028 FR-030). The frame serves the Blend's own routes under /app, so the paths start with /app.
+  # Nothing here sends anything: an invoice is a DRAFT a person sends, an email is a DRAFT in the outbox, a request for quotation is a record.
+  offers:
+    operations:
+      - name: inventory.lookup
+        description: Looks items up in the catalogue by words of their name, kind or SKU (every word must match). Returns the matches with stock and the net price in euros, best match first.
+        access: read
+        path: /app/sales-desk/operations/inventory.lookup
+        input:
+          type: object
+          required: [query]
+          additionalProperties: false
+          properties:
+            query: { type: string, minLength: 1, maxLength: 100, description: "Words to look for, for example: usb-c cable, or monitor 27, or a SKU." }
+            limit: { type: integer, minimum: 1, maximum: 50, description: "How many items to return at most (default 10)." }
+            in_stock_only: { type: boolean, description: "Only items that are in stock." }
+        output:
+          type: object
+          required: [query, total_matches, items]
+          properties:
+            query: { type: string }
+            total_matches: { type: integer }
+            items:
+              type: array
+              items:
+                type: object
+                required: [sku, name, stock, in_stock, price, currency]
+                properties:
+                  sku: { type: string }
+                  name: { type: string }
+                  stock: { type: integer }
+                  in_stock: { type: boolean }
+                  price: { type: number, description: "Net unit price in euros." }
+                  currency: { type: string }
+            message: { type: string }
+      - name: invoice.create
+        description: Makes a DRAFT invoice for a customer from lines of SKU and quantity. It is only a draft, a person reviews and sends it; the stock is checked but not reserved. Refused, with the reason, for an unknown SKU or more than is in stock. Give an idempotency_key so a retry returns the same draft.
+        access: write
+        path: /app/sales-desk/operations/invoice.create
+        input:
+          type: object
+          required: [customer, lines]
+          additionalProperties: false
+          properties:
+            customer: { type: string, minLength: 1, maxLength: 120, description: "Who the invoice is for." }
+            lines:
+              type: array
+              minItems: 1
+              maxItems: 50
+              items:
+                type: object
+                required: [sku, quantity]
+                additionalProperties: false
+                properties:
+                  sku: { type: string, minLength: 1, maxLength: 40 }
+                  quantity: { type: integer, minimum: 1, maximum: 10000 }
+            idempotency_key: { type: string, minLength: 8, maxLength: 64, description: "Any text that is the same on a retry of the same call: the same draft comes back instead of a second one." }
+        output:
+          type: object
+          required: [invoice_id, status, customer, lines, subtotal, tax, total, currency]
+          properties:
+            invoice_id: { type: string }
+            status: { type: string, enum: [draft] }
+            customer: { type: string }
+            lines:
+              type: array
+              items:
+                type: object
+                required: [sku, name, quantity, unit_price, line_total]
+            subtotal: { type: number }
+            tax_rate: { type: number }
+            tax: { type: number }
+            total: { type: number }
+            currency: { type: string }
+            replayed: { type: boolean }
+            note: { type: string }
+      - name: email.send
+        description: Queues an email as a DRAFT in this box's outbox. It is never sent from here, a person reviews the draft and sends it. Refused, with the reason, for an address that is not one plain address.
+        access: write
+        path: /app/sales-desk/operations/email.send
+        input:
+          type: object
+          required: [to, subject, body]
+          additionalProperties: false
+          properties:
+            to: { type: string, minLength: 3, maxLength: 254, description: "One email address." }
+            subject: { type: string, minLength: 1, maxLength: 200, description: "One line." }
+            body: { type: string, minLength: 1, maxLength: 10000, description: "The text of the email." }
+        output:
+          type: object
+          required: [outbox_id, status, to, subject]
+          properties:
+            outbox_id: { type: string }
+            status: { type: string, enum: [draft] }
+            to: { type: string }
+            subject: { type: string }
+            note: { type: string }
+      - name: rfq.create
+        description: Turns the free text of a request for quotation into a structured record, the items with quantities (matched to the catalogue where it is clear) and the deadline, plus a summary. A person quotes it; nothing is promised. What could not be read as an item comes back under unparsed.
+        access: write
+        path: /app/sales-desk/operations/rfq.create
+        input:
+          type: object
+          required: [customer, text]
+          additionalProperties: false
+          properties:
+            customer: { type: string, minLength: 1, maxLength: 120 }
+            text: { type: string, minLength: 1, maxLength: 5000, description: "What the customer asked for, in their own words." }
+        output:
+          type: object
+          required: [rfq_id, status, customer, items, summary]
+          properties:
+            rfq_id: { type: string }
+            status: { type: string, enum: [new] }
+            customer: { type: string }
+            items:
+              type: array
+              items:
+                type: object
+                required: [line, description, quantity, quantity_assumed, matched_sku]
+            deadline: { type: [string, 'null'], description: "YYYY-MM-DD, or null when none was given or it could not be read." }
+            deadline_text: { type: [string, 'null'] }
+            unparsed: { type: array, items: { type: string } }
+            summary: { type: string }
+            currency: { type: string }
+            note: { type: string }
