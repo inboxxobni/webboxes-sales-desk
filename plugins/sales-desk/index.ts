@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { salesDeskRoutes } from './routes.ts'
+import { callChecksFromEnv, salesDeskRoutes } from './routes.ts'
 import { fileStore } from './store.ts'
 
 export const name = 'sales-desk'
@@ -14,7 +14,7 @@ export function apply(ctx: Context) {
   const store = fileStore(join(ctx.appInstance.home, 'sales-desk.json'))
 
   // one mount of its own: the routes are /sales-desk/operations/<name> and /sales-desk/desk (the frame adds /app in front)
-  ctx.router.route('/sales-desk', salesDeskRoutes(store))
+  ctx.router.route('/sales-desk', salesDeskRoutes(store, () => new Date(), callChecksFromEnv(process.env)))
   ctx.effect(() =>
     ctx.home.widget({
       id: 'sales-desk',

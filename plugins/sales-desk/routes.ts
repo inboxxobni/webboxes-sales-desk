@@ -1,4 +1,5 @@
 import { Acryl } from '@acryldev/blends'
+import { verifyCall } from './call-signature.ts'
 import { type Caller, type Desk, LIMITS, Refusal, emailSend, inventoryLookup, invoiceCreate, rfqCreate } from './domain.ts'
 import { CURRENCY } from './seed.ts'
 import type { DeskStore } from './store.ts'
@@ -46,7 +47,29 @@ ${table(['SKU', 'Item', 'In stock', 'Price (net)'], desk.inventory.map((i) => ro
 </body></html>`
 }
 
-export function salesDeskRoutes(store: DeskStore, clock: () => Date = () => new Date()): Acryl {
+/**
+ * How the desk checks that a call really comes from the platform's broker (WebBoxes spec 001 TD-013): the box's WEBBOXES_WEBHOOK_SECRET, and for this release
+ * WEBBOXES_ALLOW_UNSIGNED_CALLS=1 accepts a call with no signature headers at all. Without a secret (a laptop) nothing can be checked and nothing is.
+ */
+export type CallChecks = { secret: string; allowUnsigned?: boolean }
+
+export function callChecksFromEnv(env: Record<string, string | undefined>): CallChecks | undefined {
+  return env.WEBBOXES_WEBHOOK_SECRET ? { secret: env.WEBBOXES_WEBHOOK_SECRET, allowUnsigned: env.WEBBOXES_ALLOW_UNSIGNED_CALLS === '1' } : undefined
+}
+
+export function salesDeskRoutes(store: DeskStore, clock: () => Date = () => new Date(), checks?: CallChecks): Acryl {
+  // call ids accepted inside the window, forgotten after it
+  const accepted = new Map<string, number>()
+  const seen = {
+    has: (id: string) => accepted.has(id),
+    add: (id: string) => {
+      const now = Date.now()
+
+      for (const [known, at] of accepted) if (now - at > 600_000) accepted.delete(known)
+      accepted.set(id, now)
+    },
+  }
+
   const refusal = (c: { json: (body: unknown, status: number) => Response }, error: Refusal) => c.json({ error: error.code, message: error.message }, error.status)
 
   return new Acryl()
@@ -58,6 +81,23 @@ export function salesDeskRoutes(store: DeskStore, clock: () => Date = () => new 
       if (length > MAX_BODY) return c.json({ error: 'too_large', message: `The input is at most ${MAX_BODY / 1024} KB.` }, 413)
 
       const text = await c.req.text()
+
+      // the envelope headers are the platform's voice only when the platform signed them: one generic 401 for every refusal, the reason stays in the log
+      if (checks) {
+        const headers: Record<string, string> = {}
+
+        c.req.raw.headers.forEach((value, key) => {
+          headers[key] = value
+        })
+
+        const verified = verifyCall({ secret: checks.secret, headers, method: 'POST', path: new URL(c.req.url).pathname, body: text, now: Math.floor(clock().getTime() / 1000), seen, allowUnsigned: checks.allowUnsigned })
+
+        if (!verified.ok) {
+          console.warn(`sales-desk: a call was refused (${verified.reason})`)
+
+          return c.json({ error: 'unauthorized', message: 'This call is not signed by the platform.' }, 401)
+        }
+      }
 
       if (text.length > MAX_BODY) return c.json({ error: 'too_large', message: `The input is at most ${MAX_BODY / 1024} KB.` }, 413)
 

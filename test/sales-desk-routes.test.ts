@@ -5,7 +5,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
 import { newDesk } from '../plugins/sales-desk/domain.ts'
-import { deskPage, salesDeskRoutes } from '../plugins/sales-desk/routes.ts'
+import { signCall } from '../plugins/sales-desk/call-signature.ts'
+import { callChecksFromEnv, deskPage, salesDeskRoutes } from '../plugins/sales-desk/routes.ts'
 import { fileStore, memoryStore } from '../plugins/sales-desk/store.ts'
 
 const NOW = new Date('2026-12-16T12:00:00Z')
@@ -178,4 +179,32 @@ test('the manifest declares exactly the operations the routes answer, with the p
     // and what comes back has every field the output schema requires
     for (const k of (o.output.required as string[]) ?? []) assert.ok(k in answer.body, `${o.name} answers ${k}`)
   }
+})
+
+test('with the box secret set, a call is accepted only when the platform signed it (spec 001 TD-013)', async () => {
+  const secret = Buffer.from('0123456789abcdef0123456789abcdef')
+  const checks = callChecksFromEnv({ WEBBOXES_WEBHOOK_SECRET: secret.toString('base64') })!
+  const app = salesDeskRoutes(memoryStore(), () => NOW, checks)
+  const path = '/operations/inventory.lookup'
+  const body = JSON.stringify({ query: 'cable' })
+  const signed = (over: Partial<Parameters<typeof signCall>[0]> = {}) =>
+    signCall({ secret, callId: crypto.randomUUID(), timestamp: Math.floor(NOW.getTime() / 1000), method: 'POST', path, body, envelope: { org: 'org-1', callerBox: BOX }, ...over })
+  const send = (headers: Record<string, string>, payload = body) => app.request(path, { method: 'POST', headers: { 'content-type': 'application/json', 'webboxes-org': 'org-1', 'webboxes-caller-box': BOX, ...headers }, body: payload })
+
+  assert.equal((await send(signed())).status, 200)
+  assert.equal((await send({})).status, 401, 'no signature, and the compatibility flag is off')
+  const replay = signed()
+  assert.equal((await send(replay)).status, 200)
+  assert.equal((await send(replay)).status, 401, 'the same call id again')
+  assert.equal((await send(signed(), JSON.stringify({ query: 'other' }))).status, 401, 'a changed body')
+  assert.equal((await send({ ...signed(), 'webboxes-org': 'org-2' })).status, 401, 'a changed envelope')
+  assert.equal((await send(signed({ timestamp: Math.floor(NOW.getTime() / 1000) - 301 }))).status, 401, 'an old call')
+  const refused = await send({})
+
+  assert.deepEqual(await refused.json(), { error: 'unauthorized', message: 'This call is not signed by the platform.' })
+
+  const lenient = salesDeskRoutes(memoryStore(), () => NOW, { ...checks, allowUnsigned: true })
+
+  assert.equal((await lenient.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, 200, 'the one-release flag accepts a call with no signature headers')
+  assert.equal(callChecksFromEnv({}), undefined, 'no secret (a laptop): nothing to check')
 })
