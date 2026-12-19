@@ -208,3 +208,43 @@ test('with the box secret set, a call is accepted only when the platform signed 
   assert.equal((await lenient.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, 200, 'the one-release flag accepts a call with no signature headers')
   assert.equal(callChecksFromEnv({}), undefined, 'no secret (a laptop): nothing to check')
 })
+
+
+const post = (app: ReturnType<typeof salesDeskRoutes>, path: string) => app.request(path, { method: 'POST' })
+const draft = { id: 'm1', to: 'a@b.co', subject: 's', body: 'b', created_at: 'now' } as never
+
+test('a person clears the drafts with box.edit and resets the stock with box.admin, the desk asking the platform for exactly those', async () => {
+  const asked: string[] = []
+  const store = memoryStore()
+  const app = salesDeskRoutes(store, () => NOW, undefined, async (_request, permission) => (asked.push(permission), true))
+
+  await store.change((d) => void d.outbox.push(draft))
+
+  const cleared = await post(app, '/desk/outbox/clear')
+
+  assert.equal(cleared.status, 200)
+  assert.deepEqual(await cleared.json(), { cleared: 1 })
+  assert.equal(store.read().outbox.length, 0)
+
+  const reset = await post(app, '/desk/settings/reset-stock')
+
+  assert.equal(reset.status, 200)
+  assert.deepEqual(asked, ['box.edit', 'box.admin'])
+})
+
+test('both are refused, and nothing changes, when the platform says no (a watch member); the page stays readable', async () => {
+  const store = memoryStore()
+  const app = salesDeskRoutes(store, () => NOW, undefined, async () => false)
+
+  await store.change((d) => void d.outbox.push(draft))
+
+  for (const path of ['/desk/outbox/clear', '/desk/settings/reset-stock']) {
+    const refused = await post(app, path)
+
+    assert.equal(refused.status, 403)
+    assert.equal(((await refused.json()) as { error: string }).error, 'forbidden')
+  }
+
+  assert.equal(store.read().outbox.length, 1)
+  assert.equal((await app.request('/desk')).status, 200)
+})

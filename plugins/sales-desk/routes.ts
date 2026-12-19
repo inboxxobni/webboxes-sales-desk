@@ -1,7 +1,8 @@
 import { Acryl } from '@acryldev/blends'
+import { createKit } from '@acryldev/webboxes-kit'
 import { verifyCall } from './call-signature.ts'
 import { type Caller, type Desk, LIMITS, Refusal, emailSend, inventoryLookup, invoiceCreate, rfqCreate } from './domain.ts'
-import { CURRENCY } from './seed.ts'
+import { CURRENCY, SEED_ITEMS } from './seed.ts'
 import type { DeskStore } from './store.ts'
 
 /**
@@ -36,6 +37,9 @@ export function deskPage(desk: Desk): string {
 <style>:root{color-scheme:light dark}body{margin:2rem auto;max-width:60rem;padding:0 1rem;font:15px/1.5 system-ui,sans-serif}h2{margin-top:2rem}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #8884;padding:.35rem .5rem;text-align:left;vertical-align:top}.none{opacity:.7}</style></head><body>
 <h1>Sales desk</h1>
 <p>What callers have made here. Drafts are for a person to review and send: this desk sends nothing.</p>
+<h2>Your actions</h2>
+<form method="post" action="desk/outbox/clear"><button type="submit">Clear the email drafts</button> <small>needs Prompt access to this box</small></form>
+<form method="post" action="desk/settings/reset-stock"><button type="submit">Reset the stock to its first values</button> <small>needs Admin access to this box</small></form>
 <h2>Draft invoices (${desk.invoices.length})</h2>
 ${table(['Draft', 'Customer', 'Lines', 'Total', 'Made'], desk.invoices.slice(-50).reverse().map((i) => row([i.id, i.customer, i.lines.map((l) => `${l.quantity} x ${l.sku}`).join(', '), money(i.total_cents), i.created_at])))}
 <h2>Email drafts in the outbox (${desk.outbox.length})</h2>
@@ -57,7 +61,16 @@ export function callChecksFromEnv(env: Record<string, string | undefined>): Call
   return env.WEBBOXES_WEBHOOK_SECRET ? { secret: env.WEBBOXES_WEBHOOK_SECRET, allowUnsigned: env.WEBBOXES_ALLOW_UNSIGNED_CALLS === '1' } : undefined
 }
 
-export function salesDeskRoutes(store: DeskStore, clock: () => Date = () => new Date(), checks?: CallChecks): Acryl {
+/**
+ * Whether the person signed in on a request may do something here, decided by the platform and not by this Blend (WebBoxes spec 028 FR-009): the kit asks the
+ * platform with the request's `webboxes-person-proof`; on a laptop the kit's local provider answers yes. A test passes its own answer.
+ */
+export type May = (request: Request, permission: string) => Promise<boolean>
+
+let kit: ReturnType<typeof createKit> | undefined
+const platformMay: May = (request, permission) => (kit ??= createKit()).permissions.may(request, permission)
+
+export function salesDeskRoutes(store: DeskStore, clock: () => Date = () => new Date(), checks?: CallChecks, may: May = platformMay): Acryl {
   // call ids accepted inside the window, forgotten after it
   const accepted = new Map<string, number>()
   const seen = {
@@ -74,6 +87,19 @@ export function salesDeskRoutes(store: DeskStore, clock: () => Date = () => new 
 
   return new Acryl()
     .get('/desk', (c) => c.html(deskPage(store.read())))
+    // what a person does on the page: writes need Prompt access (box.edit), the settings need Admin (box.admin); the platform answers, this code only asks
+    .post('/desk/outbox/clear', async (c) => {
+      if (!(await may(c.req.raw, 'box.edit')))
+        return c.json({ error: 'forbidden', message: 'Clearing the drafts needs Prompt access to this box.' }, 403)
+
+      return c.json({ cleared: await store.change((desk) => desk.outbox.splice(0).length) })
+    })
+    .post('/desk/settings/reset-stock', async (c) => {
+      if (!(await may(c.req.raw, 'box.admin')))
+        return c.json({ error: 'forbidden', message: 'Resetting the stock needs Admin access to this box.' }, 403)
+
+      return c.json({ items: await store.change((desk) => ((desk.inventory = SEED_ITEMS.map((item) => ({ ...item }))), desk.inventory.length)) })
+    })
     .post('/operations/:name', async (c) => {
       const name = c.req.param('name')
       const length = Number(c.req.header('content-length') ?? 0)
